@@ -1,7 +1,6 @@
 import 'dart:async';
 import 'dart:collection';
 import 'dart:io';
-import 'dart:math' show min;
 import 'dart:typed_data';
 
 import 'package:PiliPlus/http/browser_ua.dart';
@@ -93,26 +92,69 @@ abstract final class MultiThreadDownloader {
   }
 }
 
-/// One stream mpv opened; restarts the transfer on every seek.
+/// One stream mpv opened.
+///
+/// Downloads belong to the stream rather than to one read position: a seek keeps the
+/// chunks that still help (lavf hops through a file's fragments while opening it, and
+/// reads the index again), and starts small, so that a probe reading a few kilobytes does
+/// not set off a full-width download that the next seek throws away.
 class _Session {
   _Session(this.stream, this.source) {
     stream
-      ..onSeek = _start
-      ..onDrain = (() => _transfer?._drained())
-      ..onClose = (() => _transfer?.cancel());
+      ..onSeek = _seek
+      ..onDrain = (() => _delivery?._drained())
+      ..onClose = _close;
     if (source.size case final size?) _onSize(size);
-    _start(0);
+    _seek(0);
   }
 
   final MpvStream stream;
   final MediaSource source;
-  _Transfer? _transfer;
+  final _chunks = SplayTreeMap<int, _Chunk>();
+  _Delivery? _delivery;
   bool _opened = false;
+  bool _closed = false;
 
-  void _start(int offset) {
-    _transfer?.cancel();
+  // After a seek, the first bytes come in small chunks, all at once; the very first one is
+  // tiny, since a probe often needs only a box header there before seeking on.
+  static const _probeChunk = 16 * 1024;
+  static const _startupChunk = 80 * 1024;
+  static const _startupSpan = _probeChunk + 3 * _startupChunk;
+  // Finished chunks kept behind the reader, for jumps back.
+  static const _keepBehind = 4 * 1024 * 1024;
+  // Chunks further ahead of a new position than this are dropped.
+  static const _keepAhead = 16 * 1024 * 1024;
+
+  int? get _last => source.size == null ? null : source.size! - 1;
+
+  void _seek(int offset) {
+    _delivery?.stop();
+    _delivery = null;
+    if (_closed) return;
+    _prune(offset);
     if (_opened && offset >= source.size!) return;
-    _transfer = _Transfer(this, stream.generation, offset)..run();
+    _delivery = _Delivery(this, stream.generation, offset)..run();
+  }
+
+  void _close() {
+    _closed = true;
+    _delivery?.stop();
+    _delivery = null;
+    for (final chunk in _chunks.values) {
+      chunk.cancel();
+    }
+    _chunks.clear();
+  }
+
+  void _onTotal(int total) {
+    if (source.size == null) {
+      source.size = total;
+      for (final chunk in _chunks.values) {
+        if (chunk.end > total - 1) chunk.end = total - 1;
+      }
+    }
+    _onSize(source.size!);
+    _delivery?.fill();
   }
 
   void _onSize(int size) {
@@ -123,6 +165,83 @@ class _Session {
 
   void _fail(int generation) {
     if (!_opened || stream.generation == generation) stream.fail();
+  }
+
+  _Chunk? _chunkAt(int pos) {
+    final key = _chunks.lastKeyBefore(pos + 1);
+    if (key == null) return null;
+    final chunk = _chunks[key]!;
+    return chunk.end >= pos ? chunk : null;
+  }
+
+  /// The chunks from the one holding [pos] on, as long as they follow each other.
+  Iterable<_Chunk> _run(int pos) sync* {
+    var chunk = _chunkAt(pos);
+    while (chunk != null) {
+      yield chunk;
+      chunk = _chunks[chunk.end + 1];
+    }
+  }
+
+  /// Drops the chunks that no longer help at [pos]: unfinished ones behind it, finished
+  /// ones behind it beyond [_keepBehind], and any beyond [_keepAhead].
+  void _prune(int pos) {
+    var behind = 0;
+    for (final chunk in _chunks.values.toList().reversed) {
+      if (chunk.end < pos) {
+        if (!chunk.done || (behind += chunk.length) > _keepBehind) {
+          _drop(chunk);
+        }
+      } else if (chunk.start > pos + _keepAhead) {
+        _drop(chunk);
+      }
+    }
+  }
+
+  void _drop(_Chunk chunk) {
+    if (_chunks[chunk.start] == chunk) _chunks.remove(chunk.start);
+    chunk.cancel();
+  }
+
+  /// Starts the missing chunks from [pos] on: within [_startupSpan] while [startup],
+  /// otherwise up to twice the thread count ahead, with at most that many running.
+  void _fill(int pos, {required bool startup}) {
+    if (_closed) return;
+    final threads = MultiThreadDownloader.threads;
+    var running = 0;
+    for (final chunk in _chunks.values) {
+      if (!chunk.done) running++;
+    }
+    final last = _last;
+    var cursor = pos;
+    var ahead = 0;
+    while (running < threads) {
+      if (last != null && cursor > last) return;
+      if (startup ? cursor - pos >= _startupSpan : ahead >= threads * 2) return;
+      if (_chunkAt(cursor) case final chunk?) {
+        cursor = chunk.end + 1;
+        ahead++;
+        continue;
+      }
+      // Until the first response tells the size, one request at a time.
+      if (last == null && _chunks.isNotEmpty) return;
+      MediaNode? node;
+      var size = cursor == pos ? _probeChunk : _startupChunk;
+      if (!startup && last != null) {
+        node = source.pick();
+        size = source.chunkSizeFor(node);
+      }
+      var end = cursor + size - 1;
+      if (_chunks.firstKeyAfter(cursor) case final next? when end >= next) {
+        end = next - 1;
+      }
+      if (last != null && end > last) end = last;
+      final chunk = _chunks[cursor] = _Chunk(this, cursor, end);
+      chunk.download(node).whenComplete(() => _delivery?.fill());
+      running++;
+      ahead++;
+      cursor = end + 1;
+    }
   }
 }
 
@@ -139,20 +258,35 @@ class _TransferError implements Exception {
 }
 
 class _Chunk {
-  _Chunk(this.start, this.end) {
+  _Chunk(this.session, this.start, this.end) {
     completer.future.ignore();
   }
 
+  final _Session session;
   final int start;
   int end;
   final completer = Completer<Uint8List>();
   final hedge = Completer<void>();
+  final _attempts = <_Attempt>{};
   _Attempt? primary;
+  bool done = false;
+  bool cancelled = false;
 
   /// mpv waits for this chunk: its transfers get less patience with stalls.
   bool urgent = false;
 
+  static const _maxFailures = 8;
+
   int get length => end - start + 1;
+  MediaSource get source => session.source;
+
+  void cancel() {
+    if (cancelled || done) return;
+    cancelled = true;
+    for (final attempt in _attempts.toList()) {
+      attempt.cancel();
+    }
+  }
 
   /// Asks for a second copy of the rest when the current one will not arrive in time: for
   /// the chunk mpv waits for, when it is projected to take long; for the ones right behind
@@ -172,13 +306,108 @@ class _Chunk {
     if (rate > 0 && remaining / rate < 1200) return;
     hedge.complete();
   }
+
+  /// Downloads the chunk, resuming and hedging as needed; [first] is the node to start on.
+  Future<void> download([MediaNode? first]) async {
+    final parts = BytesBuilder(copy: false);
+    var offset = start;
+    var failures = 0;
+    var hedged = false;
+    final tried = <MediaNode>{};
+
+    void finish() {
+      final bytes = parts.takeBytes();
+      if (bytes.length == length) {
+        done = true;
+        completer.complete(bytes);
+      } else {
+        fail(const _TransferError('length mismatch'));
+      }
+    }
+
+    while (!cancelled) {
+      final a = _Attempt(this, first ?? source.pick(tried), offset, end);
+      first = null;
+      primary = a;
+      final aRun = a.run();
+      bool aOk;
+      if (hedged ||
+          !await Future.any([
+            aRun.then((_) => false),
+            hedge.future.then((_) => true),
+          ])) {
+        aOk = await aRun;
+      } else {
+        // The copy that reaches the end first wins; the primary's bytes up to the cut are
+        // kept either way.
+        hedged = true;
+        final cut = a.start + a.received;
+        final node = source.pickProven({...tried, a.node});
+        if (cancelled || node == a.node || cut > end) {
+          aOk = await aRun;
+        } else {
+          final h = _Attempt(this, node, cut, end);
+          final hRun = h.run();
+          final primaryFirst = await Future.any([
+            aRun.then((_) => true),
+            hRun.then((_) => false),
+          ]);
+          if (primaryFirst) {
+            aOk = await aRun;
+            if (aOk) {
+              h.cancel();
+            } else if (!cancelled) {
+              parts.add(a.take(cut - a.start));
+              tried.add(a.node);
+              if (await hRun) {
+                parts.add(h.take());
+                return finish();
+              }
+              if (cancelled) return;
+              parts.add(h.take());
+              offset = cut + h.received;
+              tried.add(h.node);
+              failures += 2;
+              if (failures >= _maxFailures) break;
+              continue;
+            }
+          } else if (await hRun) {
+            a.cancel();
+            await aRun;
+            parts
+              ..add(a.take(cut - a.start))
+              ..add(h.take());
+            return finish();
+          } else {
+            aOk = await aRun;
+          }
+        }
+      }
+      if (aOk) {
+        parts.add(a.take());
+        return finish();
+      }
+      if (cancelled) return;
+      parts.add(a.take());
+      offset += a.received;
+      tried.add(a.node);
+      if (++failures >= _maxFailures) break;
+      if (tried.length >= source.nodes.length) tried.clear();
+      await Future<void>.delayed(Duration(milliseconds: 150 * failures));
+    }
+    if (!cancelled) fail(_TransferError('range $start-$end failed'));
+  }
+
+  void fail(Object error) {
+    if (session._chunks[start] == this) session._chunks.remove(start);
+    if (!completer.isCompleted) completer.completeError(error);
+  }
 }
 
 /// One HTTP range request.
 class _Attempt {
-  _Attempt(this.transfer, this.chunk, this.node, this.start, this.end);
+  _Attempt(this.chunk, this.node, this.start, this.end);
 
-  final _Transfer transfer;
   final _Chunk chunk;
   final MediaNode node;
   final int start;
@@ -202,12 +431,12 @@ class _Attempt {
   int get elapsedMs => _watch.elapsedMilliseconds;
   int get idleMs => elapsedMs - _lastData;
 
-  MediaSource get _source => transfer.session.source;
+  MediaSource get _source => chunk.session.source;
 
   /// Runs the request; true when all of [start]..[end] arrived. Never throws.
   Future<bool> run() async {
     node.inflight++;
-    transfer._attempts.add(this);
+    chunk._attempts.add(this);
     _watch.start();
     Timer? watchdog;
     try {
@@ -274,7 +503,7 @@ class _Attempt {
       watchdog?.cancel();
       _watch.stop();
       node.inflight--;
-      transfer._attempts.remove(this);
+      chunk._attempts.remove(this);
     }
   }
 
@@ -299,7 +528,7 @@ class _Attempt {
       }
       end = last;
     }
-    if (total != null) transfer._onTotal(total);
+    if (total != null) chunk.session._onTotal(total);
   }
 
   /// The received bytes, or their first [count].
@@ -321,158 +550,25 @@ class _Attempt {
   }
 }
 
-/// Delivers the file from one position on, until mpv seeks or closes.
-class _Transfer {
-  _Transfer(this.session, this.generation, this.start) : _next = start;
+/// Hands the file to mpv from one position on, until mpv seeks or closes.
+class _Delivery {
+  _Delivery(this.session, this.generation, this.pos);
 
   final _Session session;
   final int generation;
-  final int start;
+  int pos;
 
-  final _chunks = Queue<_Chunk>();
-  final _attempts = <_Attempt>{};
-  int _next;
-  int _running = 0;
-  bool _cancelled = false;
+  bool _stopped = false;
+  // Small chunks only, until mpv shows it reads on rather than probing.
+  bool _startup = true;
   Completer<void>? _drain;
-
-  MediaSource get source => session.source;
 
   // Queued in the native stream beyond mpv's own cache.
   static const _highWater = 8 * 1024 * 1024;
   static const _lowWater = 4 * 1024 * 1024;
-  static const _firstChunk = 256 * 1024;
-  static const _maxFailures = 8;
 
-  int? get _last => source.size == null ? null : source.size! - 1;
-
-  void _onTotal(int total) {
-    if (source.size == null) {
-      source.size = total;
-      if (_chunks.isNotEmpty && _chunks.last.end > total - 1) {
-        _chunks.last.end = total - 1;
-      }
-    }
-    session._onSize(source.size!);
-    _fill();
-  }
-
-  void _fill() {
-    final threads = MultiThreadDownloader.threads;
-    while (!_cancelled && _running < threads && _chunks.length < threads * 2) {
-      final last = _last;
-      final _Chunk chunk;
-      MediaNode? node;
-      if (last == null) {
-        // The first response tells the size.
-        if (_chunks.isNotEmpty) return;
-        chunk = _Chunk(_next, _next + _firstChunk - 1);
-      } else {
-        if (_next > last) return;
-        node = source.pick();
-        chunk = _Chunk(_next, min(_next + source.chunkSizeFor(node) - 1, last));
-      }
-      _next = chunk.end + 1;
-      _chunks.add(chunk);
-      _running++;
-      _download(chunk, node).whenComplete(() {
-        _running--;
-        _fill();
-      });
-    }
-  }
-
-  Future<void> _download(_Chunk c, [MediaNode? first]) async {
-    final parts = BytesBuilder(copy: false);
-    var offset = c.start;
-    var failures = 0;
-    var hedged = false;
-    final tried = <MediaNode>{};
-
-    void finish() {
-      final bytes = parts.takeBytes();
-      if (bytes.length == c.length) {
-        c.completer.complete(bytes);
-      } else {
-        c.completer.completeError(const _TransferError('length mismatch'));
-      }
-    }
-
-    while (!_cancelled) {
-      final a = _Attempt(this, c, first ?? source.pick(tried), offset, c.end);
-      first = null;
-      c.primary = a;
-      final aRun = a.run();
-      bool aOk;
-      if (hedged ||
-          !await Future.any([
-            aRun.then((_) => false),
-            c.hedge.future.then((_) => true),
-          ])) {
-        aOk = await aRun;
-      } else {
-        // The copy that reaches the end first wins; the primary's bytes up to the cut are
-        // kept either way.
-        hedged = true;
-        final cut = a.start + a.received;
-        final node = source.pick({...tried, a.node});
-        if (_cancelled || node == a.node || cut > c.end) {
-          aOk = await aRun;
-        } else {
-          final h = _Attempt(this, c, node, cut, c.end);
-          final hRun = h.run();
-          final primaryFirst = await Future.any([
-            aRun.then((_) => true),
-            hRun.then((_) => false),
-          ]);
-          if (primaryFirst) {
-            aOk = await aRun;
-            if (aOk) {
-              h.cancel();
-            } else if (!_cancelled) {
-              parts.add(a.take(cut - a.start));
-              tried.add(a.node);
-              if (await hRun) {
-                parts.add(h.take());
-                return finish();
-              }
-              if (_cancelled) return;
-              parts.add(h.take());
-              offset = cut + h.received;
-              tried.add(h.node);
-              failures += 2;
-              if (failures >= _maxFailures) break;
-              continue;
-            }
-          } else if (await hRun) {
-            a.cancel();
-            await aRun;
-            parts
-              ..add(a.take(cut - a.start))
-              ..add(h.take());
-            return finish();
-          } else {
-            aOk = await aRun;
-          }
-        }
-      }
-      if (aOk) {
-        parts.add(a.take());
-        return finish();
-      }
-      if (_cancelled) return;
-      parts.add(a.take());
-      offset += a.received;
-      tried.add(a.node);
-      if (++failures >= _maxFailures) break;
-      if (tried.length >= source.nodes.length) tried.clear();
-      await Future<void>.delayed(Duration(milliseconds: 150 * failures));
-    }
-    if (!_cancelled && !c.completer.isCompleted) {
-      c.completer.completeError(
-        _TransferError('range ${c.start}-${c.end} failed'),
-      );
-    }
+  void fill() {
+    if (!_stopped) session._fill(pos, startup: _startup);
   }
 
   Future<Uint8List> _await(_Chunk c) async {
@@ -483,44 +579,65 @@ class _Transfer {
           const Duration(milliseconds: 300),
         );
       } on TimeoutException {
-        if (_cancelled) throw const _Cancelled();
+        if (_stopped || c.cancelled) throw const _Cancelled();
         var index = 0;
-        for (final chunk in _chunks.take(4)) {
+        for (final chunk in session._run(pos).take(4)) {
           chunk.considerHedge(waited: index++ == 0);
         }
       }
     }
   }
 
+  Future<void> _waitDrain(int below) async {
+    if (session.stream.requestDrain(below) <= below) return;
+    final drain = _drain = Completer<void>();
+    await drain.future;
+    _drain = null;
+  }
+
   Future<void> run() async {
     final stream = session.stream;
-    _fill();
-    while (!_cancelled && _chunks.isNotEmpty) {
-      final chunk = _chunks.first;
+    var delivered = 0;
+    fill();
+    while (!_stopped) {
+      var chunk = session._chunkAt(pos);
+      if (chunk == null) {
+        fill();
+        chunk = session._chunkAt(pos);
+      }
       final Uint8List data;
       try {
+        if (chunk == null) throw const _TransferError('nothing to download');
         data = await _await(chunk);
       } catch (e) {
-        if (!_cancelled) {
+        if (!_stopped) {
           if (kDebugMode) debugPrint('btr: $e');
           session._fail(generation);
-          cancel();
+          stop();
         }
         return;
       }
-      if (_cancelled) return;
-      _chunks.removeFirst();
-      final queued = stream.push(data, generation: generation);
-      if (queued < 0) return cancel();
-      if (_last case final last? when chunk.end >= last) {
+      if (_stopped) return;
+      final from = pos - chunk.start;
+      final slice = from == 0 ? data : Uint8List.sublistView(data, from);
+      final queued = stream.push(slice, generation: generation);
+      if (queued < 0) return stop();
+      pos = chunk.end + 1;
+      delivered += slice.length;
+      if (session._last case final last? when pos > last) {
         stream.eof();
-        return cancel();
+        return stop();
       }
-      _fill();
-      if (queued > _highWater && stream.requestDrain(_lowWater) > _lowWater) {
-        final drain = _drain = Completer<void>();
-        await drain.future;
-        _drain = null;
+      session._prune(pos);
+      if (_startup && delivered >= _Session._startupSpan) {
+        // Full width once mpv has consumed most of it, rather than seeking away.
+        await _waitDrain(_Session._startupChunk);
+        if (_stopped) return;
+        _startup = false;
+      }
+      fill();
+      if (queued > _highWater) {
+        await _waitDrain(_lowWater);
       }
     }
   }
@@ -529,13 +646,8 @@ class _Transfer {
     if (_drain case final drain? when !drain.isCompleted) drain.complete();
   }
 
-  void cancel() {
-    if (_cancelled) return;
-    _cancelled = true;
-    for (final attempt in _attempts.toList()) {
-      attempt.cancel();
-    }
-    _chunks.clear();
+  void stop() {
+    _stopped = true;
     _drained();
   }
 }

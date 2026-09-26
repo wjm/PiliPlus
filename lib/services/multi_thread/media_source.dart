@@ -38,8 +38,9 @@ class MediaSource {
   // A measured speed is trusted this long; a node left out for being slow gets another try
   // afterwards, since routes change.
   static const _measurementTtl = 90000;
-  // Transfers shorter than this say little about a node's speed.
-  static const _minSampleBytes = 48 * 1024;
+  // Transfers shorter than this say little about a node's speed: they measure its latency
+  // and the burst it sends before settling (or stalling).
+  static const _minSampleBytes = 192 * 1024;
   static const _defaultBps = 1024 * 1024.0;
 
   static bool _isAkamai(Uri uri) => uri.host.endsWith('.akamaized.net');
@@ -127,8 +128,37 @@ class MediaSource {
     return best!;
   }
 
-  void _measure(MediaNode node, int bytes, int elapsedMs) {
-    if (bytes < _minSampleBytes || elapsedMs <= 0) return;
+  /// The node for a rescue copy: among those with a fresh measurement, the one expected to
+  /// deliver soonest; [pick] when none is measured. Untested nodes are for exploring, not
+  /// for rescuing.
+  MediaNode pickProven([Set<MediaNode> exclude = const {}]) {
+    final now = DateTime.now().millisecondsSinceEpoch;
+    MediaNode? best;
+    double bestScore = double.infinity;
+    for (final node in nodes) {
+      if (node.banned ||
+          node.blockedUntil > now ||
+          exclude.contains(node) ||
+          !_fresh(node, now) ||
+          node.bps <= 0) {
+        continue;
+      }
+      final score = (node.inflight + 1) / node.bps;
+      if (score < bestScore) {
+        bestScore = score;
+        best = node;
+      }
+    }
+    return best ?? pick(exclude);
+  }
+
+  void _measure(
+    MediaNode node,
+    int bytes,
+    int elapsedMs, {
+    bool force = false,
+  }) {
+    if ((bytes < _minSampleBytes && !force) || elapsedMs <= 0) return;
     final bps = bytes * 1000 / elapsedMs;
     node
       ..bps = node.bps == 0 ? bps : node.bps * 0.65 + bps * 0.35
@@ -154,8 +184,9 @@ class MediaSource {
       ..blockedUntil =
           DateTime.now().millisecondsSinceEpoch +
           min(60000, 3000 * (1 << min(node.failures, 4)));
-    // A stalled transfer's speed is worth knowing: it makes the node less attractive.
-    _measure(node, receivedBytes, elapsedMs);
+    // A stalled transfer's speed is worth knowing, however little arrived: it makes the
+    // node less attractive.
+    _measure(node, receivedBytes, elapsedMs, force: elapsedMs >= 1000);
     // A node that twice fails without sending a byte, and never delivered, is dropped for
     // this file (it lacks the file or refuses the signature).
     if (receivedBytes == 0 && ++node.emptyFailures >= 2 && !node.succeeded) {
