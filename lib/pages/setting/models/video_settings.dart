@@ -3,6 +3,7 @@ import 'dart:io';
 import 'package:PiliPlus/models/common/video/audio_quality.dart';
 import 'package:PiliPlus/models/common/video/cdn_type.dart';
 import 'package:PiliPlus/models/common/video/live_quality.dart';
+import 'package:PiliPlus/models/common/video/multi_thread_cdn_mode.dart';
 import 'package:PiliPlus/models/common/video/video_decode_type.dart';
 import 'package:PiliPlus/models/common/video/video_quality.dart';
 import 'package:PiliPlus/pages/setting/models/model.dart';
@@ -10,6 +11,7 @@ import 'package:PiliPlus/pages/setting/widgets/ordered_multi_select_dialog.dart'
 import 'package:PiliPlus/pages/setting/widgets/select_dialog.dart';
 import 'package:PiliPlus/plugin/pl_player/models/audio_output_type.dart';
 import 'package:PiliPlus/plugin/pl_player/models/hwdec_type.dart';
+import 'package:PiliPlus/services/multi_thread/multi_thread_downloader.dart';
 import 'package:PiliPlus/utils/filtering_text.dart';
 import 'package:PiliPlus/utils/storage.dart';
 import 'package:PiliPlus/utils/storage_key.dart';
@@ -74,6 +76,26 @@ List<SettingsModel> get videoSettings => [
     subtitle: '测速通过模拟加载视频实现，注意流量消耗，结果仅供参考',
     setKey: SettingBoxKey.cdnSpeedTest,
     defaultVal: true,
+  ),
+  SwitchModel(
+    title: '多线程下载',
+    subtitle: '将视频分段后从多个 CDN 节点并发下载，改善海外冷门/高码率视频卡顿（对之后打开的视频生效）',
+    leading: const Icon(Icons.call_split),
+    setKey: SettingBoxKey.multiThreadDownload,
+    defaultVal: false,
+    onChanged: (value) => MultiThreadDownloader.enabled = value,
+  ),
+  NormalModel(
+    title: '多线程下载线程数',
+    leading: const Icon(Icons.linear_scale),
+    getSubtitle: () => '当前：${Pref.multiThreadCount}（每路音/视频流的并发连接上限）',
+    onTap: _showMultiThreadCountDialog,
+  ),
+  NormalModel(
+    title: '多线程下载 CDN',
+    leading: const Icon(MdiIcons.serverNetwork),
+    getSubtitle: () => '当前：${Pref.multiThreadCdnMode.desc}，本地到大陆网络太差时选海外 CDN',
+    onTap: _showMultiThreadCdnDialog,
   ),
   SwitchModel(
     title: '音频不跟随 CDN 设置',
@@ -187,6 +209,44 @@ Future<void> _showCDNDialog(BuildContext context, VoidCallback setState) async {
   if (res != null) {
     VideoUtils.cdnService = res;
     await GStorage.setting.put(SettingBoxKey.CDNService, res.name);
+    setState();
+  }
+}
+
+Future<void> _showMultiThreadCountDialog(
+  BuildContext context,
+  VoidCallback setState,
+) async {
+  final res = await showDialog<int>(
+    context: context,
+    builder: (context) => SelectDialog<int>(
+      title: '多线程下载线程数',
+      value: Pref.multiThreadCount,
+      values: const [4, 8, 12, 16, 24, 32].map((e) => (e, '$e')).toList(),
+    ),
+  );
+  if (res != null) {
+    MultiThreadDownloader.threads = res;
+    await GStorage.setting.put(SettingBoxKey.multiThreadCount, res);
+    setState();
+  }
+}
+
+Future<void> _showMultiThreadCdnDialog(
+  BuildContext context,
+  VoidCallback setState,
+) async {
+  final res = await showDialog<MultiThreadCdnMode>(
+    context: context,
+    builder: (context) => SelectDialog<MultiThreadCdnMode>(
+      title: '多线程下载 CDN',
+      value: Pref.multiThreadCdnMode,
+      values: MultiThreadCdnMode.values.map((e) => (e, e.desc)).toList(),
+    ),
+  );
+  if (res != null) {
+    MultiThreadDownloader.cdnMode = res;
+    await GStorage.setting.put(SettingBoxKey.multiThreadCdnMode, res.index);
     setState();
   }
 }

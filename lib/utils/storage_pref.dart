@@ -20,6 +20,7 @@ import 'package:PiliPlus/models/common/super_resolution_type.dart';
 import 'package:PiliPlus/models/common/theme/theme_type.dart';
 import 'package:PiliPlus/models/common/video/audio_quality.dart';
 import 'package:PiliPlus/models/common/video/cdn_type.dart';
+import 'package:PiliPlus/models/common/video/multi_thread_cdn_mode.dart';
 import 'package:PiliPlus/models/common/video/live_quality.dart';
 import 'package:PiliPlus/models/common/video/subtitle_pref_type.dart';
 import 'package:PiliPlus/models/common/video/video_decode_type.dart';
@@ -443,6 +444,18 @@ abstract final class Pref {
 
   static bool get cdnSpeedTest =>
       _setting.get(SettingBoxKey.cdnSpeedTest, defaultValue: true);
+
+  static bool get multiThreadDownload =>
+      _setting.get(SettingBoxKey.multiThreadDownload, defaultValue: false);
+
+  static int get multiThreadCount =>
+      _setting.get(SettingBoxKey.multiThreadCount, defaultValue: 8);
+
+  static MultiThreadCdnMode get multiThreadCdnMode =>
+      MultiThreadCdnMode.values[_setting.get(
+        SettingBoxKey.multiThreadCdnMode,
+        defaultValue: MultiThreadCdnMode.mainland.index,
+      )];
 
   static bool get autoUpdate =>
       _setting.get(SettingBoxKey.autoUpdate, defaultValue: true);

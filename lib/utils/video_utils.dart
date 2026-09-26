@@ -1,6 +1,7 @@
 import 'package:PiliPlus/models/common/video/cdn_type.dart';
 import 'package:PiliPlus/models/common/video/video_decode_type.dart';
 import 'package:PiliPlus/models_new/live/live_room_play_info/codec.dart';
+import 'package:PiliPlus/services/multi_thread/multi_thread_downloader.dart';
 import 'package:PiliPlus/utils/extension/iterable_ext.dart';
 import 'package:PiliPlus/utils/storage_pref.dart';
 import 'package:flutter/foundation.dart' show kDebugMode, debugPrint;
@@ -89,6 +90,19 @@ abstract final class VideoUtils {
               .replace(host: defaultCDNService.host ?? CDNService.ali.host)
               .toString();
   }
+
+  /// The URL for the player: [url] itself, or a multi-thread download of it when enabled.
+  /// [playUrls] are the addresses [url] was picked from.
+  static String getPlaySource(
+    String url,
+    Iterable<String>? playUrls, {
+    bool isAudio = false,
+  }) =>
+      MultiThreadDownloader.wrap(
+        [url, ...?playUrls],
+        preferredHost: isAudio && disableAudioCDN ? null : cdnService.host,
+      ) ??
+      url;
 
   static String getLiveCdnUrl(CodecItem e, {int index = 0}) {
     final urlInfo = e.urlInfo.getOrFirst(index);

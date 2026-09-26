@@ -133,6 +133,9 @@ class VideoDetailController extends GetxController
   late VideoItem firstVideo;
   String? videoUrl;
   String? audioUrl;
+  // The addresses [videoUrl] and [audioUrl] were picked from, for multi-thread download.
+  Iterable<String>? _videoPlayUrls;
+  Iterable<String>? _audioPlayUrls;
   Duration? defaultST;
   Duration? playedTime;
   String playedTimePos(bool hasParams) {
@@ -691,7 +694,7 @@ class VideoDetailController extends GetxController
       ..buffered.value = 0;
 
     firstVideo = findVideoByQa(currentVideoQa.code, setCodecs: true);
-    videoUrl = VideoUtils.getCdnUrl(firstVideo.playUrls);
+    videoUrl = VideoUtils.getCdnUrl(_videoPlayUrls = firstVideo.playUrls);
 
     /// 根据currentAudioQa 重新设置audioUrl
     if (currentAudioQa != null) {
@@ -699,7 +702,10 @@ class VideoDetailController extends GetxController
         (i) => i.id == currentAudioQa!.code,
         orElse: () => data.dash!.audio!.first,
       );
-      audioUrl = VideoUtils.getCdnUrl(firstAudio.playUrls, isAudio: true);
+      audioUrl = VideoUtils.getCdnUrl(
+        _audioPlayUrls = firstAudio.playUrls,
+        isAudio: true,
+      );
     }
 
     playerInit();
@@ -734,8 +740,14 @@ class VideoDetailController extends GetxController
               hasDashAudio: entry.hasDashAudio,
             )
           : NetworkSource(
-              videoSource: videoUrl!,
-              audioSource: audioUrl,
+              videoSource: VideoUtils.getPlaySource(videoUrl!, _videoPlayUrls),
+              audioSource: audioUrl == null || audioUrl!.isEmpty
+                  ? audioUrl
+                  : VideoUtils.getPlaySource(
+                      audioUrl!,
+                      _audioPlayUrls,
+                      isAudio: true,
+                    ),
             ),
       seekTo: seek,
       duration: data.timeLength == null
@@ -904,6 +916,7 @@ class VideoDetailController extends GetxController
           }
 
           audioUrl = '';
+          _videoPlayUrls = _audioPlayUrls = null;
 
           // 实际为FLV/MP4格式，但已被淘汰，这里仅做兜底处理
           final videoQuality = VideoQuality.fromCode(data.quality!);
@@ -960,7 +973,7 @@ class VideoDetailController extends GetxController
       );
       _setVideoHeight();
 
-      videoUrl = VideoUtils.getCdnUrl(firstVideo.playUrls);
+      videoUrl = VideoUtils.getCdnUrl(_videoPlayUrls = firstVideo.playUrls);
 
       /// 优先顺序 设置中指定质量 -> 当前可选的最高质量
       AudioItem? firstAudio;
@@ -979,10 +992,14 @@ class VideoDetailController extends GetxController
           (e) => e.id == closestNumber,
           orElse: () => audioList.first,
         );
-        audioUrl = VideoUtils.getCdnUrl(firstAudio.playUrls, isAudio: true);
+        audioUrl = VideoUtils.getCdnUrl(
+          _audioPlayUrls = firstAudio.playUrls,
+          isAudio: true,
+        );
         currentAudioQa = AudioQuality.fromCode(firstAudio.id);
       } else {
         audioUrl = '';
+        _audioPlayUrls = null;
       }
       await _initPlayerIfNeeded(autoFullScreenFlag);
     } else {
@@ -1271,6 +1288,7 @@ class VideoDetailController extends GetxController
     defaultST = null;
     videoUrl = null;
     audioUrl = null;
+    _videoPlayUrls = _audioPlayUrls = null;
 
     // danmaku
     savedDanmaku = null;
@@ -1559,6 +1577,8 @@ class VideoDetailController extends GetxController
           TextButton(
             onPressed: () {
               Get.back();
+              if (videoUrl != this.videoUrl) _videoPlayUrls = null;
+              if (audioUrl != this.audioUrl) _audioPlayUrls = null;
               this.videoUrl = videoUrl;
               this.audioUrl = audioUrl;
               playerInit();
