@@ -807,14 +807,16 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
         video = audio;
       } else {
         // dely_open need provide length
+        // EDL lengths count bytes: local paths (also of a downloaded video played in the
+        // online page) may not be ASCII.
         video =
             ('edl://'
             '!no_chapters;'
             // '!delay_open,media_type=video;'
-            '%${isFileSource ? utf8.encode(video).length : video.length}%$video;'
+            '%${utf8.encode(video).length}%$video;'
             '!new_stream;!no_chapters;'
             // '!delay_open,media_type=audio;'
-            '%${isFileSource ? utf8.encode(audio).length : audio.length}%$audio');
+            '%${utf8.encode(audio).length}%$audio');
       }
       audioFilterExtras(volume, map: extras);
     }

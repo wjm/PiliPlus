@@ -445,6 +445,9 @@ abstract final class Pref {
   static bool get cdnSpeedTest =>
       _setting.get(SettingBoxKey.cdnSpeedTest, defaultValue: true);
 
+  static bool get preferDownloadedVideo =>
+      _setting.get(SettingBoxKey.preferDownloadedVideo, defaultValue: true);
+
   static bool get multiThreadDownload =>
       _setting.get(SettingBoxKey.multiThreadDownload, defaultValue: false);
 

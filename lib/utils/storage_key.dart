@@ -92,6 +92,7 @@ abstract final class SettingBoxKey {
       multiThreadDownload = 'multiThreadDownload',
       multiThreadCount = 'multiThreadCount',
       multiThreadCdnMode = 'multiThreadCdnMode',
+      preferDownloadedVideo = 'preferDownloadedVideo',
       horizontalPreview = 'horizontalPreview',
       banWordForReply = 'banWordForReply',
       banWordForZone = 'banWordForZone',

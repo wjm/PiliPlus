@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io' show File;
 import 'dart:math' show min;
 import 'dart:ui';
 
@@ -136,6 +137,9 @@ class VideoDetailController extends GetxController
   // The addresses [videoUrl] and [audioUrl] were picked from, for multi-thread download.
   Iterable<String>? _videoPlayUrls;
   Iterable<String>? _audioPlayUrls;
+  // A completed download of this page, played instead of [videoUrl] and [audioUrl] until
+  // another quality, audio or codec is picked.
+  BiliDownloadEntryInfo? _localEntry;
   Duration? defaultST;
   Duration? playedTime;
   String playedTimePos(bool hasParams) {
@@ -687,6 +691,7 @@ class VideoDetailController extends GetxController
   void updatePlayer() {
     final currentVideoQa = this.currentVideoQa.value;
     if (currentVideoQa == null) return;
+    _localEntry = null;
     _autoPlay.value = true;
     playedTime = plPlayerController.videoPlayerController?.state.position;
     plPlayerController
@@ -739,6 +744,8 @@ class VideoDetailController extends GetxController
               isMp4: entry.mediaType == 1,
               hasDashAudio: entry.hasDashAudio,
             )
+          : _localEntry != null
+          ? _localPlaySource(_localEntry!)
           : NetworkSource(
               videoSource: VideoUtils.getPlaySource(videoUrl!, _videoPlayUrls),
               audioSource: audioUrl == null || audioUrl!.isEmpty
@@ -830,6 +837,55 @@ class VideoDetailController extends GetxController
 
   Volume? volume;
 
+  static FileSource _localSource(BiliDownloadEntryInfo entry) => FileSource(
+    dir: entry.entryDirPath,
+    typeTag: entry.typeTag!,
+    isMp4: entry.mediaType == 1,
+    hasDashAudio: entry.hasDashAudio,
+  );
+
+  /// Plays [entry]'s files as a network source: the page stays online (replies, danmaku
+  /// chart, view points, …), only the media comes from disk.
+  static NetworkSource _localPlaySource(BiliDownloadEntryInfo entry) {
+    final files = _localSource(entry);
+    return NetworkSource(
+      videoSource: files.videoSource,
+      audioSource: files.audioSource,
+    );
+  }
+
+  /// The completed download of the current page, when downloads are preferred and its
+  /// files are still there.
+  Future<BiliDownloadEntryInfo?> _findLocalEntry() async {
+    if (isFileSource || !Pref.preferDownloadedVideo) return null;
+    final downloadService = Get.find<DownloadService>();
+    await downloadService.waitForInitialization;
+    for (final entry in downloadService.downloadList) {
+      if (entry.cid != cid.value ||
+          !entry.isCompleted ||
+          entry.typeTag == null) {
+        continue;
+      }
+      final source = _localSource(entry);
+      if (File(source.videoSource).existsSync() &&
+          (source.audioSource == null ||
+              File(source.audioSource!).existsSync())) {
+        if (kDebugMode) {
+          debugPrint('local: playing download ${entry.entryDirPath}');
+        }
+        return entry;
+      }
+    }
+    return null;
+  }
+
+  /// The quality menus show the downloaded quality while it plays.
+  void _showLocalQuality() {
+    if (_localEntry case final entry?) {
+      currentVideoQa.value = VideoQuality.fromCode(entry.preferedVideoQuality);
+    }
+  }
+
   // 视频链接
   /// TODO: merge [DownloadHttp.getVideoUrl].
   Future<void> queryVideoUrl({
@@ -852,6 +908,7 @@ class VideoDetailController extends GetxController
 
   @pragma('vm:prefer-inline')
   Future<void> _queryVideoUrl(bool fromReset, bool autoFullScreenFlag) async {
+    _localEntry = await _findLocalEntry();
     if (plPlayerController.enableSponsorBlock && isBlock && !fromReset) {
       querySponsorBlock(bvid: bvid, cid: cid.value);
     }
@@ -929,6 +986,7 @@ class VideoDetailController extends GetxController
           _setVideoHeight();
           currentDecodeFormats = VideoDecodeFormatType.AVC;
           currentVideoQa.value = videoQuality;
+          _showLocalQuality();
           await _initPlayerIfNeeded(autoFullScreenFlag);
           return;
         } else {
@@ -1001,6 +1059,7 @@ class VideoDetailController extends GetxController
         audioUrl = '';
         _audioPlayUrls = null;
       }
+      _showLocalQuality();
       await _initPlayerIfNeeded(autoFullScreenFlag);
     } else {
       _autoPlay.value = false;
@@ -1289,6 +1348,7 @@ class VideoDetailController extends GetxController
     videoUrl = null;
     audioUrl = null;
     _videoPlayUrls = _audioPlayUrls = null;
+    _localEntry = null;
 
     // danmaku
     savedDanmaku = null;
@@ -1579,6 +1639,7 @@ class VideoDetailController extends GetxController
               Get.back();
               if (videoUrl != this.videoUrl) _videoPlayUrls = null;
               if (audioUrl != this.audioUrl) _audioPlayUrls = null;
+              _localEntry = null;
               this.videoUrl = videoUrl;
               this.audioUrl = audioUrl;
               playerInit();

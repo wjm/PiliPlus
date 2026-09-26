@@ -77,6 +77,13 @@ List<SettingsModel> get videoSettings => [
     setKey: SettingBoxKey.cdnSpeedTest,
     defaultVal: true,
   ),
+  const SwitchModel(
+    title: '优先播放已下载的视频',
+    subtitle: '视频已离线缓存时，详情页直接播放本地文件；切换画质时改用在线播放',
+    leading: Icon(Icons.download_done_outlined),
+    setKey: SettingBoxKey.preferDownloadedVideo,
+    defaultVal: true,
+  ),
   SwitchModel(
     title: '多线程下载',
     subtitle: '将视频分段后从多个 CDN 节点并发下载，改善海外冷门/高码率视频卡顿（对之后打开的视频生效）',
