@@ -2,22 +2,45 @@ import 'dart:math' show max, min;
 
 import 'package:PiliPlus/models/common/video/multi_thread_cdn_mode.dart';
 
+/// What is known about a CDN host, shared by all files: a host that is slow or cannot be
+/// reached from here stays so for the next video, and the video and audio streams load
+/// the same hosts.
+class _HostHealth {
+  double bps = 0;
+  int measuredAt = 0;
+  int failures = 0;
+  int blockedUntil = 0;
+  int inflight = 0;
+}
+
 /// A CDN address of a media file and what is known about it.
 class MediaNode {
-  MediaNode(this.url) : uri = Uri.parse(url);
+  MediaNode(this.url)
+    : uri = Uri.parse(url),
+      _host = _hosts.putIfAbsent(Uri.parse(url).host, _HostHealth.new);
+
+  static final _hosts = <String, _HostHealth>{};
 
   final String url;
   final Uri uri;
+  final _HostHealth _host;
 
   /// Measured bytes per second, smoothed.
-  double bps = 0;
-  int measuredAt = 0;
+  double get bps => _host.bps;
+  set bps(double value) => _host.bps = value;
+  int get measuredAt => _host.measuredAt;
+  set measuredAt(int value) => _host.measuredAt = value;
+  int get failures => _host.failures;
+  set failures(int value) => _host.failures = value;
+  int get blockedUntil => _host.blockedUntil;
+  set blockedUntil(int value) => _host.blockedUntil = value;
+  int get inflight => _host.inflight;
+  set inflight(int value) => _host.inflight = value;
+
+  // Refusals concern this file's signed address, not the host.
   bool succeeded = false;
-  int failures = 0;
   int emptyFailures = 0;
-  int blockedUntil = 0;
   bool banned = false;
-  int inflight = 0;
 
   @override
   String toString() => uri.host;

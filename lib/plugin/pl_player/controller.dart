@@ -818,6 +818,7 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
       }
       audioFilterExtras(volume, map: extras);
     }
+    MultiThreadDownloader.addFileOptions(video, extras);
 
     assert(!isLive || seekTo == null);
     await player.open(

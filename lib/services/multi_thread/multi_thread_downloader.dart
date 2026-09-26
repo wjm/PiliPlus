@@ -45,6 +45,7 @@ abstract final class MultiThreadDownloader {
       final error = MpvStreamProtocol.register(player, protocol, _onOpen);
       if (error == 0) {
         _available = true;
+        _trace('attached to player ${player.handle}');
       } else if (kDebugMode) {
         debugPrint('mpv_stream_cb_add_ro: $error');
       }
@@ -65,11 +66,27 @@ abstract final class MultiThreadDownloader {
     if (urls.isEmpty) return null;
     final id = _nextId++;
     _sources[id] = MediaSource(urls.map(MediaNode.new).toList());
+    _trace('wrap $id: ${urls.map((e) => Uri.parse(e).host).join(', ')}');
     // Keep the recent ones: mpv reopens a URL when it reloads or seeks far.
     while (_sources.length > 16) {
       _sources.remove(_sources.keys.first);
     }
     return '$protocol://$id';
+  }
+
+  /// Adds the per-file mpv options [uri] needs when it contains URLs from [wrap].
+  ///
+  /// mpv treats stream callback protocols as unsafe, and since 0.41 an `edl://` playlist
+  /// may only open safe streams, so the `btr://` parts of PiliPlus's video+audio EDL are
+  /// refused ("No protocol handler found"). The EDL and its parts are made here, so unsafe
+  /// streams are allowed for this file only; the option is reset with the next file.
+  static void addFileOptions(String uri, Map<String, String> extras) {
+    if (uri.contains('$protocol://')) {
+      extras['load-unsafe-playlists'] = 'yes';
+    }
+    _trace(
+      'file options for ${uri.length > 80 ? uri.substring(0, 80) : uri}: $extras',
+    );
   }
 
   /// Serves [urls] as they are, without a player; for tests.
@@ -81,9 +98,17 @@ abstract final class MultiThreadDownloader {
     return '$protocol://$id';
   }
 
+  /// Debug builds only: what the downloader does, prefixed `btr:`.
+  static void _trace(String message) {
+    if (kDebugMode) debugPrint('btr: $message');
+  }
+
   static void _onOpen(MpvStream stream) {
     final id = int.tryParse(stream.uri.substring(protocol.length + 3));
     final source = id == null ? null : _sources[id];
+    _trace(
+      'open ${stream.uri} (source ${source == null ? 'unknown' : 'known'})',
+    );
     if (source == null) {
       stream.fail();
       return;
@@ -128,6 +153,9 @@ class _Session {
   int? get _last => source.size == null ? null : source.size! - 1;
 
   void _seek(int offset) {
+    MultiThreadDownloader._trace(
+      '${stream.uri} seek $offset gen ${stream.generation}',
+    );
     _delivery?.stop();
     _delivery = null;
     if (_closed) return;
@@ -137,6 +165,7 @@ class _Session {
   }
 
   void _close() {
+    MultiThreadDownloader._trace('${stream.uri} closed');
     _closed = true;
     _delivery?.stop();
     _delivery = null;
@@ -159,11 +188,15 @@ class _Session {
 
   void _onSize(int size) {
     if (_opened) return;
+    MultiThreadDownloader._trace('${stream.uri} opened, size $size');
     _opened = true;
     stream.open(size);
   }
 
   void _fail(int generation) {
+    MultiThreadDownloader._trace(
+      '${stream.uri} FAILED gen $generation (opened: $_opened)',
+    );
     if (!_opened || stream.generation == generation) stream.fail();
   }
 
@@ -372,8 +405,9 @@ class _Chunk {
               continue;
             }
           } else if (await hRun) {
+            // Not awaited: a primary still connecting cannot be interrupted, and would hold
+            // the chunk until the connection timeout. Its bytes up to the cut are buffered.
             a.cancel();
-            await aRun;
             parts
               ..add(a.take(cut - a.start))
               ..add(h.take());
@@ -492,7 +526,12 @@ class _Attempt {
     } catch (e) {
       _subscription?.cancel();
       _request?.abort();
-      if (_cancelled) {
+      // A connection that fails is the host's fault even when the attempt was cancelled
+      // meanwhile (a faster copy won while this one was still connecting).
+      if (_cancelled &&
+          e is! SocketException &&
+          e is! HandshakeException &&
+          e is! TimeoutException) {
         _source.sample(node, received, elapsedMs);
       } else {
         _source.failure(node, received, elapsedMs);
@@ -558,6 +597,7 @@ class _Delivery {
   final int generation;
   int pos;
 
+  final _watch = Stopwatch()..start();
   bool _stopped = false;
   // Small chunks only, until mpv shows it reads on rather than probing.
   bool _startup = true;
@@ -621,6 +661,12 @@ class _Delivery {
       final from = pos - chunk.start;
       final slice = from == 0 ? data : Uint8List.sublistView(data, from);
       final queued = stream.push(slice, generation: generation);
+      if (delivered == 0) {
+        MultiThreadDownloader._trace(
+          '${stream.uri} gen $generation first bytes after '
+          '${_watch.elapsedMilliseconds} ms',
+        );
+      }
       if (queued < 0) return stop();
       pos = chunk.end + 1;
       delivered += slice.length;
