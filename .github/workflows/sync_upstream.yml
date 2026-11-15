@@ -1,0 +1,127 @@
+name: Sync upstream
+
+# Merges bggRGjQaUbCoE/PiliPlus into the branch this is run on, keeping this fork's
+# changes (multi-thread download, media-kit fork), pushes the result, then starts the
+# Build workflow on it. See .github/scripts/sync_upstream.sh for what is merged how.
+#
+# Secret SYNC_TOKEN (recommended): a fine-grained token with read/write access to
+# Contents and Workflows of this repository, and to Contents of <owner>/media-kit.
+# Without it the built-in token is used: a push of upstream changes to workflow files
+# is then refused by GitHub, and the media-kit fork is not updated.
+
+on:
+    workflow_dispatch:
+        inputs:
+            build_android:
+                description: "Build Android after merging"
+                required: false
+                default: true
+                type: boolean
+            build_ios:
+                description: "Build iOS after merging"
+                required: false
+                default: false
+                type: boolean
+            build_mac:
+                description: "Build Mac after merging"
+                required: false
+                default: false
+                type: boolean
+            build_win_x64:
+                description: "Build Win-x64 after merging"
+                required: false
+                default: false
+                type: boolean
+            build_linux_x64:
+                description: "Build Linux-x64 after merging"
+                required: false
+                default: false
+                type: boolean
+            tag:
+                description: "Release tag for the build (empty: no release)"
+                required: false
+                default: ""
+                type: string
+
+permissions:
+    contents: write
+    actions: write
+
+concurrency:
+    group: sync-upstream-${{ github.ref }}
+    cancel-in-progress: false
+
+jobs:
+    sync:
+        name: Merge upstream
+        runs-on: ubuntu-latest
+        steps:
+            - name: Checkout
+              uses: actions/checkout@v7
+              with:
+                  fetch-depth: 0
+                  token: ${{ secrets.SYNC_TOKEN || github.token }}
+
+            - name: Git identity
+              run: |
+                  git config --global user.name "${{ github.actor }}"
+                  git config --global user.email "${{ github.actor_id }}+${{ github.actor }}@users.noreply.github.com"
+                  echo "START=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
+
+            - name: Merge upstream
+              id: merge
+              env:
+                  OWNER: ${{ github.repository_owner }}
+                  MEDIA_KIT_TOKEN: ${{ secrets.SYNC_TOKEN }}
+              run: bash .github/scripts/sync_upstream.sh
+
+            - name: Install Flutter
+              uses: subosito/flutter-action@v2
+              with:
+                  channel: stable
+                  flutter-version-file: pubspec.yaml
+                  cache: true
+
+            # Upstream's lock, or a newer commit of the media-kit fork: pin the media-kit
+            # packages to the fork's current native branch.
+            - name: Update pubspec.lock
+              run: |
+                  python3 -I .github/scripts/fork_pubspec.py unlock pubspec.lock "${{ github.repository_owner }}"
+                  flutter pub get
+                  git add pubspec.lock
+
+            - name: Commit and push
+              run: |
+                  if [ -f "$(git rev-parse --git-dir)/MERGE_HEAD" ]; then
+                    git commit --no-edit
+                  elif ! git diff --cached --quiet; then
+                    git commit -m "chore: update media-kit"
+                  fi
+                  if [ "$(git rev-parse HEAD)" != "$START" ]; then
+                    git push origin "HEAD:${{ github.ref_name }}"
+                    echo "Pushed $(git rev-parse --short HEAD) to ${{ github.ref_name }}" >> "$GITHUB_STEP_SUMMARY"
+                  else
+                    echo "Nothing new upstream." >> "$GITHUB_STEP_SUMMARY"
+                  fi
+
+    build:
+        name: Start Build
+        needs: sync
+        if: ${{ inputs.build_android || inputs.build_ios || inputs.build_mac || inputs.build_win_x64 || inputs.build_linux_x64 }}
+        runs-on: ubuntu-latest
+        steps:
+            # A workflow_dispatch started with the built-in token does start a run.
+            - name: Start the Build workflow
+              env:
+                  GH_TOKEN: ${{ github.token }}
+              run: |
+                  gh workflow run build.yml \
+                    --repo "${{ github.repository }}" \
+                    --ref "${{ github.ref_name }}" \
+                    -f build_android=${{ inputs.build_android }} \
+                    -f build_ios=${{ inputs.build_ios }} \
+                    -f build_mac=${{ inputs.build_mac }} \
+                    -f build_win_x64=${{ inputs.build_win_x64 }} \
+                    -f build_linux_x64=${{ inputs.build_linux_x64 }} \
+                    -f tag="${{ inputs.tag }}"
+                  echo "Build started: ${{ github.server_url }}/${{ github.repository }}/actions/workflows/build.yml" >> "$GITHUB_STEP_SUMMARY"
